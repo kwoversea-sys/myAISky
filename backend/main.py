@@ -11,11 +11,10 @@ myAISky - AI Weather & Agent Monitoring Dashboard (backend)
     WEATHER_DB       SQLite 파일 경로 (기본: backend/weather_logs.db, 서버 시작 시 자동 생성)
     COLLECT_INTERVAL 자동 수집 주기(초, 기본 600)
 
-기상 데이터 소스:
-    1) 기상청 초단기실황(getUltraSrtNcst) - 기온/습도/풍속/강수/강수형태
-       + 초단기예보(getUltraSrtFcst)   - 하늘상태(SKY: 맑음/구름많음/흐림), 6시간 기온 예보
-    2) Open-Meteo (키 없음 / 기상청 장애 시 폴백, 트렌드 보조)
-    3) 오프라인 샘플 데이터
+기상 데이터 소스: Korea Meteorological Administration (KMA) 단일 소스
+    - 초단기실황(getUltraSrtNcst): 기온/습도/풍속/1시간 강수/강수형태  ← 주 데이터
+    - 초단기예보(getUltraSrtFcst): 하늘상태(맑음/구름많음/흐림), 6시간 기온 예보 (보조)
+    - KMA 호출 실패 시: weather_logs 에 마지막으로 적재된 KMA 관측을 stale=true 로 반환
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-import random
+import re
 import sqlite3
 import threading
 import time
@@ -32,12 +31,12 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -69,6 +68,7 @@ CACHE_TTL = 300  # 같은 격자 재조회 최소 간격(초)
 HTTP_TIMEOUT = 8
 
 KMA_BASE = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+KMA_SOURCE = "Korea Meteorological Administration (KMA)"
 
 
 # ---------------------------------------------------------------------------
@@ -92,9 +92,11 @@ class WeatherData(BaseModel):
     condition: str                  # 맑음 / 구름많음 / 흐림 / 비 ...
     sky: Optional[str] = None       # SKY 코드 기반 하늘상태
     precip_type: Optional[str] = None  # PTY 코드 기반 강수형태
-    source: str                     # KMA / Open-Meteo / Sample
+    source: str                     # Korea Meteorological Administration (KMA)
     observed_at: str                # 관측 시각 (YYYY-MM-DD HH:MM)
     fetched_at: str
+    stale: bool = False             # True = KMA 실패로 DB 최근 관측을 반환
+    stale_reason: Optional[str] = None  # stale 일 때 KMA 실패 사유 (키 마스킹됨)
     trend: list[TrendPoint] = []
 
 
@@ -162,6 +164,8 @@ def init_db() -> None:
                 UNIQUE (timestamp, source, nx, ny)       -- 같은 관측을 중복 저장하지 않음
             )""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_weather_logs_ts ON weather_logs(timestamp)")
+        # 이전 버전에서 'KMA' 로 저장된 행을 새 출처 표기로 통일
+        conn.execute("UPDATE OR IGNORE weather_logs SET source = ? WHERE source = 'KMA'", (KMA_SOURCE,))
 
 
 def save_weather_log(w: WeatherData) -> bool:
@@ -197,7 +201,45 @@ SKY_CODE = {"1": "맑음", "3": "구름많음", "4": "흐림"}
 
 
 class KMAError(Exception):
-    pass
+    """code: KMA resultCode/returnReasonCode('03','22','30'...) 또는 'HTTP403', 'NETWORK', 'PARSE'."""
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        self.code = code
+
+
+# 재시도해도 소용없는 인증/활용신청 오류 → 긴 백오프
+KMA_AUTH_CODES = {"20", "30", "31", "32", "HTTP401", "HTTP403", "NOKEY"}
+KMA_BACKOFF_AUTH = 900       # 초
+KMA_BACKOFF_QUOTA = 1800     # 22 LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS
+KMA_BACKOFF_DEFAULT = 60     # 네트워크/일시 오류
+
+
+def _kma_backoff_seconds(code: Optional[str]) -> int:
+    if code in KMA_AUTH_CODES:
+        return KMA_BACKOFF_AUTH
+    if code == "22":
+        return KMA_BACKOFF_QUOTA
+    return KMA_BACKOFF_DEFAULT
+
+
+def _mask_key(text: str) -> str:
+    """로그/응답에 serviceKey 가 새지 않도록 마스킹 (requests 예외 메시지에는 전체 URL 이 들어감)."""
+    text = re.sub(r"(serviceKey=)[^&\s'\"]+", r"\1***", str(text), flags=re.IGNORECASE)
+    if KMA_SERVICE_KEY:
+        for k in {KMA_SERVICE_KEY, quote(KMA_SERVICE_KEY, safe=""), quote(KMA_SERVICE_KEY)}:
+            text = text.replace(k, "***")
+    return text
+
+
+def _parse_kma_xml_error(text: str) -> tuple[Optional[str], Optional[str]]:
+    """OpenAPI_ServiceResponse(XML) 에러 → (returnReasonCode, returnAuthMsg/errMsg)."""
+    def tag(name: str) -> Optional[str]:
+        m = re.search(rf"<{name}>\s*(.*?)\s*</{name}>", text or "", re.S)
+        return m.group(1) if m else None
+    code = tag("returnReasonCode") or tag("resultCode")
+    msg = tag("returnAuthMsg") or tag("resultMsg") or tag("errMsg")
+    return code, msg
 
 
 def latlon_to_kma_grid(lat: float, lon: float) -> tuple[int, int]:
@@ -223,17 +265,34 @@ def _kma_request(operation: str, base: datetime, base_time: str, nx: int, ny: in
         "serviceKey": KMA_SERVICE_KEY, "pageNo": 1, "numOfRows": rows, "dataType": "JSON",
         "base_date": base.strftime("%Y%m%d"), "base_time": base_time, "nx": nx, "ny": ny,
     }
-    r = requests.get(f"{KMA_BASE}/{operation}", params=params, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
     try:
-        body = r.json()["response"]
+        r = requests.get(f"{KMA_BASE}/{operation}", params=params, timeout=HTTP_TIMEOUT)
+    except requests.RequestException as e:
+        raise KMAError(f"network error {type(e).__name__}: {_mask_key(e)}", "NETWORK") from None
+    if r.status_code != 200:
+        code, msg = _parse_kma_xml_error(r.text)
+        detail = f" {code} {msg}" if code else ""
+        raise KMAError(f"HTTP {r.status_code}{detail}",
+                       code if code in KMA_AUTH_CODES or code == "22" else f"HTTP{r.status_code}")
+    try:
+        data = r.json()
     except ValueError:
         # 인증 실패 등은 XML(OpenAPI_ServiceResponse)로 내려옴
-        raise KMAError(f"non-JSON response: {r.text[:120]}") from None
-    header = body["header"]
-    if header["resultCode"] != "00":
-        raise KMAError(f"{header['resultCode']} {header['resultMsg']}")
-    return body["body"]["items"]["item"]
+        code, msg = _parse_kma_xml_error(r.text)
+        if code:
+            raise KMAError(f"{code} {msg}", code) from None
+        raise KMAError(f"non-JSON response: {_mask_key(r.text[:120])}", "PARSE") from None
+    try:
+        header = data["response"]["header"]
+        result = str(header["resultCode"])
+        if result != "00":
+            raise KMAError(f"{result} {header.get('resultMsg', '')}", result)
+        items = data["response"]["body"]["items"]["item"]
+    except (KeyError, TypeError, AttributeError) as e:
+        raise KMAError(f"unexpected response structure: {type(e).__name__} {e}", "PARSE") from None
+    if not isinstance(items, list) or not items:
+        raise KMAError("empty items", "PARSE")
+    return items
 
 
 def fetch_kma_ultra_ncst(nx: int, ny: int, now: Optional[datetime] = None) -> dict:
@@ -245,18 +304,33 @@ def fetch_kma_ultra_ncst(nx: int, ny: int, now: Optional[datetime] = None) -> di
     for _ in range(3):
         try:
             items = _kma_request("getUltraSrtNcst", base, base.strftime("%H00"), nx, ny, 20)
+        except KMAError as e:
+            if e.code != "03":       # NO_DATA 만 과거 시각으로 재시도 (인증/트래픽 오류는 즉시 실패)
+                raise
+            last_err = e
+            base -= timedelta(hours=1)
+            continue
+        try:
             v = {it["category"]: it["obsrValue"] for it in items}
+
+            def num(cat: str) -> Optional[float]:
+                try:
+                    return float(v[cat])
+                except (KeyError, TypeError, ValueError):
+                    return None
+            temperature = num("T1H")
+            if temperature is None:
+                raise KMAError("T1H 누락 또는 숫자 아님", "PARSE")
             return {
-                "temperature": float(v["T1H"]),
-                "humidity": float(v["REH"]) if "REH" in v else None,
-                "wind_speed": float(v["WSD"]) if "WSD" in v else None,
-                "precipitation": float(v.get("RN1", 0) or 0),
+                "temperature": temperature,
+                "humidity": num("REH"),
+                "wind_speed": num("WSD"),
+                "precipitation": num("RN1") or 0.0,
                 "pty": str(v.get("PTY", "0")),
                 "observed": base,
             }
-        except KMAError as e:
-            last_err = e
-            base -= timedelta(hours=1)
+        except (KeyError, TypeError, AttributeError) as e:
+            raise KMAError(f"unexpected item structure: {type(e).__name__} {e}", "PARSE") from None
     raise last_err
 
 
@@ -283,18 +357,21 @@ def fetch_kma_ultra_fcst(nx: int, ny: int, now: Optional[datetime] = None) -> di
 
 
 def fetch_kma_weather(nx: int, ny: int) -> Optional[dict]:
-    """기상청 실시간 기온/날씨 상태. 키가 없거나 실패하면 None."""
+    """기상청 실시간 기온/날씨 상태. 키가 없거나 초단기실황이 실패하면 KMAError."""
     if not KMA_SERVICE_KEY:
-        return None
+        raise KMAError("KMA_SERVICE_KEY 미설정", "NOKEY")
     try:
         ncst = fetch_kma_ultra_ncst(nx, ny)
-    except Exception as e:  # noqa: BLE001
+    except KMAError as e:
         add_log("WeatherAgent", f"KMA 초단기실황 실패: {e}", "WARN")
-        return None
+        raise
+    except Exception as e:  # noqa: BLE001
+        add_log("WeatherAgent", f"KMA 초단기실황 실패: {_mask_key(e)}", "WARN")
+        raise KMAError(_mask_key(f"{type(e).__name__}: {e}"), "PARSE") from None
     try:
         fcst = fetch_kma_ultra_fcst(nx, ny)
     except Exception as e:  # noqa: BLE001
-        add_log("WeatherAgent", f"KMA 초단기예보 실패(하늘상태 생략): {e}", "WARN")
+        add_log("WeatherAgent", f"KMA 초단기예보 실패(하늘상태 생략): {_mask_key(e)}", "WARN")
         fcst = {"sky": None, "forecast": []}
 
     pty = ncst["pty"]
@@ -309,82 +386,33 @@ def fetch_kma_weather(nx: int, ny: int) -> Optional[dict]:
         "condition": condition,
         "sky": fcst["sky"],
         "precip_type": precip_type,
-        "source": "KMA",
+        "source": KMA_SOURCE,
         "observed_at": ncst["observed"].strftime("%Y-%m-%d %H:%M"),
         "kma_forecast": fcst["forecast"],
     }
 
 
 # ---------------------------------------------------------------------------
-# Open-Meteo (키 불필요) - 폴백 + 시간별 온도 트렌드
+# 트렌드 (DB 에 쌓인 KMA 관측 + KMA 초단기예보)
 # ---------------------------------------------------------------------------
-WMO_CODE = {0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림", 45: "안개", 48: "안개",
-            51: "이슬비", 53: "이슬비", 55: "이슬비", 61: "비", 63: "비", 65: "강한 비",
-            71: "눈", 73: "눈", 75: "강한 눈", 80: "소나기", 81: "소나기", 82: "강한 소나기",
-            95: "뇌우", 96: "뇌우", 99: "뇌우"}
+def _compact(ts: str) -> str:
+    """'YYYY-MM-DD HH:MM' → 'YYYYMMDDHHMM' (날짜가 다른 같은 시각끼리 충돌하지 않도록)."""
+    return ts.replace("-", "").replace(" ", "").replace(":", "")
 
 
-def fetch_open_meteo(lat: float, lon: float) -> Optional[dict]:
-    params = {
-        "latitude": lat, "longitude": lon, "timezone": "auto",
-        "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation,weather_code",
-        "hourly": "temperature_2m", "past_hours": 12, "forecast_hours": 12,
-        "wind_speed_unit": "ms",
-    }
-    try:
-        r = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        d = r.json()
-        cur = d["current"]
-        trend = [{"time": t[-5:], "temperature": temp}
-                 for t, temp in zip(d["hourly"]["time"], d["hourly"]["temperature_2m"])
-                 if temp is not None]
-        return {
-            "temperature": cur["temperature_2m"],
-            "humidity": cur.get("relative_humidity_2m"),
-            "wind_speed": cur.get("wind_speed_10m"),
-            "precipitation": cur.get("precipitation"),
-            "condition": WMO_CODE.get(cur.get("weather_code"), "알 수 없음"),
-            "source": "Open-Meteo",
-            "observed_at": cur["time"].replace("T", " "),
-            "trend": trend,
-        }
-    except Exception as e:  # noqa: BLE001
-        add_log("WeatherAgent", f"Open-Meteo failed: {e.__class__.__name__}", "WARN")
-        return None
-
-
-def sample_weather() -> dict:
-    now = datetime.now()
-    base = 12 + 6 * math.sin((now.hour - 9) / 24 * 2 * math.pi)
-    trend = []
-    for i in range(-12, 13):
-        t = now + timedelta(hours=i)
-        trend.append({"time": t.strftime("%H:00"),
-                      "temperature": round(12 + 6 * math.sin((t.hour - 9) / 24 * 2 * math.pi)
-                                           + random.uniform(-0.5, 0.5), 1)})
-    return {"temperature": round(base, 1), "humidity": 55.0, "wind_speed": 2.4,
-            "precipitation": 0.0, "condition": "맑음 (샘플)", "source": "Sample",
-            "observed_at": now.strftime("%Y-%m-%d %H:%M"), "trend": trend}
-
-
-def build_trend(kma: Optional[dict], om: Optional[dict]) -> list[dict]:
-    """트렌드 차트: DB 에 쌓인 기상청 관측(과거) + 초단기예보(미래). 부족하면 Open-Meteo."""
-    if kma:
-        observed = kma["observed_at"]  # "YYYY-MM-DD HH:MM"
-        since = (datetime.strptime(observed, "%Y-%m-%d %H:%M") - timedelta(hours=12)
-                 ).strftime("%Y-%m-%d %H:%M")
-        series: dict[str, float] = {}  # 전체 시각(YYYYMMDDHHMM) → 기온, 시각 충돌 방지
-        for r in recent_weather_logs(200):
-            if r["source"] == "KMA" and since <= r["timestamp"] < observed:
-                series[r["timestamp"].replace("-", "").replace(" ", "").replace(":", "")] = r["temperature"]
-        series[observed.replace("-", "").replace(" ", "").replace(":", "")] = kma["temperature"]
-        for p in kma["kma_forecast"]:
-            series.setdefault(p["key"], p["temperature"])
-        points = [{"time": f"{k[8:10]}:{k[10:12]}", "temperature": series[k]} for k in sorted(series)]
-        if len(points) >= 6:
-            return points
-    return (om or {}).get("trend") or sample_weather()["trend"]
+def build_trend(kma: dict) -> list[dict]:
+    """과거 12시간 관측(weather_logs) + 현재 실황 + 향후 6시간 초단기예보."""
+    observed = kma["observed_at"]  # "YYYY-MM-DD HH:MM"
+    since = (datetime.strptime(observed, "%Y-%m-%d %H:%M") - timedelta(hours=12)
+             ).strftime("%Y-%m-%d %H:%M")
+    series: dict[str, float] = {}
+    for r in recent_weather_logs(200):
+        if r["source"] == KMA_SOURCE and since <= r["timestamp"] < observed:
+            series[_compact(r["timestamp"])] = r["temperature"]
+    series[_compact(observed)] = kma["temperature"]
+    for p in kma["kma_forecast"]:
+        series.setdefault(p["key"], p["temperature"])
+    return [{"time": f"{k[8:10]}:{k[10:12]}", "temperature": series[k]} for k in sorted(series)]
 
 
 # ---------------------------------------------------------------------------
@@ -392,38 +420,84 @@ def build_trend(kma: Optional[dict], om: Optional[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 _cache: dict[tuple, tuple[float, WeatherData]] = {}
 _cache_lock = threading.Lock()
+_kma_backoff: dict[tuple, tuple[float, str]] = {}   # (nx, ny) → (재호출 허용 시각, 실패 사유)
+
+
+class WeatherUnavailable(Exception):
+    pass
+
+
+def _last_stored(nx: int, ny: int, city: str, lat: float, lon: float) -> Optional[WeatherData]:
+    """KMA 호출 실패 시 DB 에 마지막으로 적재된 KMA 관측을 stale 표시와 함께 반환."""
+    for r in recent_weather_logs(50):
+        if r["source"] == KMA_SOURCE and r["nx"] == nx and r["ny"] == ny:
+            return WeatherData(city=city, latitude=lat, longitude=lon, nx=nx, ny=ny,
+                               temperature=r["temperature"], humidity=r["humidity"],
+                               wind_speed=r["wind_speed"], precipitation=r["precipitation"],
+                               condition=r["condition"], source=KMA_SOURCE,
+                               observed_at=r["timestamp"], stale=True,
+                               fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    return None
 
 
 def collect_weather(nx: int = KMA_NX, ny: int = KMA_NY, city: str = DEFAULT_CITY,
                     lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON,
                     force: bool = False) -> WeatherData:
-    """기상청 → Open-Meteo → 샘플 순으로 조회하고, 실데이터는 weather_logs 에 저장."""
+    """기상청 초단기실황을 조회해 weather_logs 에 INSERT 하고 반환.
+    실패하면 DB 의 마지막 관측(stale=True), 그것도 없으면 WeatherUnavailable."""
     key = (nx, ny, city)
     with _cache_lock:
         hit = _cache.get(key)
         if hit and not force and time.time() - hit[0] < CACHE_TTL:
             return hit[1]
+        backoff = _kma_backoff.get((nx, ny))
 
-    kma = fetch_kma_weather(nx, ny)
-    om = None if kma and len(kma["kma_forecast"]) >= 3 else fetch_open_meteo(lat, lon)
-    data = kma or om or sample_weather()
-    data["trend"] = build_trend(kma, om)
-    data.pop("kma_forecast", None)
-
-    w = WeatherData(city=city, latitude=lat, longitude=lon,
-                    nx=nx if data["source"] == "KMA" else None,
-                    ny=ny if data["source"] == "KMA" else None,
-                    fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **data)
-
-    if w.source != "Sample":
+    kma = None
+    if backoff and time.time() < backoff[0]:
+        # 실패 백오프 중: KMA 재호출하지 않음 (22 트래픽 초과 방지)
+        reason = f"{backoff[1]} (백오프 {int(backoff[0] - time.time())}s 남음)"
+    else:
         try:
-            inserted = save_weather_log(w)
-            add_log("DBAgent", f"weather_logs {'INSERT' if inserted else 'skip(중복)'} "
-                               f"{w.observed_at} {w.temperature}°C {w.condition}")
-        except sqlite3.Error as e:
-            add_log("DBAgent", f"DB 저장 실패: {e}", "WARN")
+            kma = fetch_kma_weather(nx, ny)
+            with _cache_lock:
+                _kma_backoff.pop((nx, ny), None)
+        except KMAError as e:
+            delay = _kma_backoff_seconds(e.code)
+            reason = _mask_key(e)
+            with _cache_lock:
+                _kma_backoff[(nx, ny)] = (time.time() + delay, reason)
+            add_log("WeatherAgent", f"KMA 실패({e.code}) → {delay}s 동안 재호출 중단", "WARN")
 
-    add_log("WeatherAgent", f"{city}: {w.temperature}°C, {w.condition} [{w.source}]")
+    if kma is None:
+        # 폴백: (a) 메모리 캐시의 마지막 정상값 → (b) DB 마지막 관측 → (c) 503
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        last = (hit[1].model_copy(update={"stale": True, "stale_reason": reason, "fetched_at": now_s})
+                if hit else _last_stored(nx, ny, city, lat, lon))
+        if last is None:
+            raise WeatherUnavailable(f"KMA API 응답 없음({reason}), 저장된 관측도 없음")
+        last.stale_reason = reason
+        try:
+            age = int((datetime.now() - datetime.strptime(last.observed_at, "%Y-%m-%d %H:%M"))
+                      .total_seconds() // 60)
+        except ValueError:
+            age = -1
+        add_log("WeatherAgent", f"{city}: KMA 응답 실패 → {'캐시' if hit else 'DB'} 최근 관측"
+                                f"({last.observed_at}, {age}분 전) 사용 [{KMA_SOURCE}]", "WARN")
+        return last
+
+    kma["trend"] = build_trend(kma)
+    kma.pop("kma_forecast")
+    w = WeatherData(city=city, latitude=lat, longitude=lon, nx=nx, ny=ny,
+                    fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **kma)
+
+    try:
+        inserted = save_weather_log(w)
+        add_log("DBAgent", f"weather_logs {'INSERT' if inserted else 'skip(중복)'} "
+                           f"{w.observed_at} {w.temperature}°C {w.condition}")
+    except sqlite3.Error as e:
+        add_log("DBAgent", f"DB 저장 실패: {e}", "WARN")
+
+    add_log("WeatherAgent", f"{city}: {w.temperature}°C, {w.condition} [{KMA_SOURCE}]")
     with _cache_lock:
         _cache[key] = (time.time(), w)
     return w
@@ -445,9 +519,9 @@ async def lifespan(_: FastAPI):
     add_log("System", "myAISky sandbox booted")
     add_log("DBAgent", f"SQLite ready: {DB_PATH.name}")
     if KMA_SERVICE_KEY:
-        add_log("WeatherAgent", f"KMA 연동 활성 (nx={KMA_NX}, ny={KMA_NY})")
+        add_log("WeatherAgent", f"Data source: {KMA_SOURCE} · getUltraSrtNcst (nx={KMA_NX}, ny={KMA_NY})")
     else:
-        add_log("WeatherAgent", "KMA_SERVICE_KEY 미설정 → Open-Meteo 폴백", "WARN")
+        add_log("WeatherAgent", "KMA_SERVICE_KEY 미설정 → 기상청 조회 불가 (.env 확인)", "WARN")
     task = asyncio.create_task(_collector_loop())
     yield
     task.cancel()
@@ -455,6 +529,11 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="myAISky", version="0.2.0",
               description="AI Weather & Agent Monitoring Dashboard", lifespan=lifespan)
+
+
+@app.exception_handler(WeatherUnavailable)
+async def _weather_unavailable(_, exc: WeatherUnavailable):
+    return JSONResponse(status_code=503, content={"detail": str(exc), "source": KMA_SOURCE})
 
 
 # ---------------------------------------------------------------------------

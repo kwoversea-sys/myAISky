@@ -30,8 +30,9 @@ function renderWeather(w) {
   $('w-rain').textContent = fmt(w.precipitation, ' mm');
   $('w-grid').textContent = w.nx != null ? `${w.nx}, ${w.ny}` : '--';
   const src = $('w-src');
-  src.textContent = w.source === 'KMA' ? '기상청 실황' : `${w.source} (폴백)`;
-  src.classList.toggle('fallback', w.source !== 'KMA');
+  src.textContent = w.stale ? `${w.source} · 최근 저장값` : w.source;
+  src.title = w.stale ? '기상청 응답 실패로 DB에 마지막으로 적재된 관측을 표시 중' : '기상청 초단기실황(getUltraSrtNcst)';
+  src.classList.toggle('fallback', !!w.stale);
   $('s-temp').innerHTML = `${esc(w.temperature)}<small>°C</small>`;
   $('s-hum').innerHTML = `${esc(fmt(w.humidity, ''))}<small>%</small>`;
   drawChart(w.trend || [], w.observed_at.slice(11, 16));
@@ -68,7 +69,7 @@ async function loadHistory() {
       <td>${r.id}</td><td>${esc(r.timestamp)}</td><td><b>${esc(r.temperature)}°C</b></td>
       <td>${look(r.condition)[0]} ${esc(r.condition)}</td><td>${esc(fmt(r.humidity, '%'))}</td>
       <td>${esc(fmt(r.wind_speed, ' m/s'))}</td>
-      <td><span class="pill ${r.source === 'KMA' ? '' : 'alt'}">${esc(r.source)}</span></td></tr>`).join('')
+      <td><span class="pill ${/\(KMA\)$/.test(r.source) ? '' : 'alt'}">${/\(KMA\)$/.test(r.source) ? 'KMA' : esc(r.source)}</span></td></tr>`).join('')
     : '<tr><td colspan="7" class="empty">기록 없음</td></tr>';
 }
 async function loadLogs() {
@@ -84,7 +85,11 @@ async function loadStats() {
 }
 async function loadWeather() {
   try { renderWeather(await getJSON('/api/weather')); }
-  catch (e) { $('w-cond').textContent = '데이터를 불러오지 못했습니다'; }
+  catch (e) {
+    $('w-cond').textContent = '기상청(KMA) 데이터를 불러오지 못했습니다';
+    $('w-src').textContent = 'Korea Meteorological Administration (KMA) · 응답 없음';
+    $('w-src').classList.add('fallback');
+  }
 }
 const refreshSide = () => Promise.allSettled([loadLogs(), loadStats(), loadHistory()]);
 
