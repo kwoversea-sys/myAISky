@@ -1,0 +1,99 @@
+:root{
+  --cream:#F8F5EE; --ink:#2B2A27; --muted:#7A746A; --line:#E6E0D3;
+  --accent:#C9824A; --sky:#5B8DB8; --char:#22252A; --char2:#2D3137; --ok:#5FB37A; --warn:#E8B05C;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:Pretendard,-apple-system,"Segoe UI","Malgun Gothic",sans-serif;
+  color:var(--ink); min-height:100vh; padding:40px 20px;
+  background:#9DB8CF url('/images/sky.jpg') center/cover fixed;
+}
+a{color:var(--sky)}
+.muted{color:var(--muted);font-size:14px}
+.container{
+  max-width:1180px; margin:0 auto; padding:32px 36px;
+  background:rgba(248,245,238,.94); border-radius:24px;
+  box-shadow:0 20px 50px rgba(30,40,60,.25), 0 2px 8px rgba(30,40,60,.08);
+  backdrop-filter:blur(6px);
+}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;
+       padding-bottom:22px;border-bottom:1px solid var(--line);margin-bottom:24px}
+h1{font-size:30px;font-weight:800;letter-spacing:-.5px}
+h1 span{color:var(--sky)}
+.subtitle{color:var(--muted);font-size:14px;margin-top:4px}
+.badge{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;
+       background:#fff;border:1px solid var(--line);font-size:13px;font-weight:600;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);animation:pulse 2s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(95,179,122,.6)}70%{box-shadow:0 0 0 8px rgba(95,179,122,0)}100%{box-shadow:0 0 0 0 rgba(95,179,122,0)}}
+
+.card{background:#fff;border:1px solid var(--line);border-radius:18px;padding:20px 22px;
+      box-shadow:0 4px 14px rgba(60,50,30,.05)}
+.card h2{font-size:14px;font-weight:700;color:var(--muted);margin-bottom:14px;letter-spacing:.2px}
+.hint{font-weight:500;font-size:12px;color:#A39C90;margin-left:6px}
+
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:20px}
+.stat .label{font-size:12px;color:var(--muted)}
+.stat .value{font-size:28px;font-weight:800;margin-top:6px;font-variant-numeric:tabular-nums}
+.stat .value small{font-size:14px;color:var(--muted);font-weight:600;margin-left:2px}
+
+.main{display:grid;grid-template-columns:1.45fr 1fr;gap:20px;margin-bottom:20px}
+.left{display:flex;flex-direction:column;gap:20px}
+
+/* 실시간 관측 카드: 날씨 상태에 따라 그라디언트 변경 */
+.hero{color:#fff;border:none;transition:background .6s;
+      background:linear-gradient(135deg,#6FA8DC 0%,#4A7FB5 100%)}
+.hero[data-theme="clear"]{background:linear-gradient(135deg,#FFB86B 0%,#5B8DB8 100%)}
+.hero[data-theme="partly"]{background:linear-gradient(135deg,#8DB4D9 0%,#5B7FA6 100%)}
+.hero[data-theme="cloudy"]{background:linear-gradient(135deg,#9AA5B1 0%,#5E6A78 100%)}
+.hero[data-theme="rain"]{background:linear-gradient(135deg,#5D7A99 0%,#2F4459 100%)}
+.hero[data-theme="snow"]{background:linear-gradient(135deg,#C9D9EA 0%,#7F97B2 100%)}
+.hero h2{color:rgba(255,255,255,.85);margin:0}
+.hero-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.src{font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.22)}
+.src.fallback{background:rgba(232,176,92,.9);color:#3A2A10}
+.now{display:flex;align-items:center;gap:20px}
+.icon{font-size:72px;line-height:1;filter:drop-shadow(0 6px 12px rgba(0,0,0,.18));animation:float 4s ease-in-out infinite}
+@keyframes float{50%{transform:translateY(-6px)}}
+.temp{font-size:68px;font-weight:800;letter-spacing:-3px;line-height:1;font-variant-numeric:tabular-nums}
+.temp sup{font-size:24px;font-weight:700;letter-spacing:0;vertical-align:top;margin-left:4px;opacity:.85}
+.cond{font-size:20px;font-weight:700;margin-top:6px}
+.meta{font-size:13px;margin-top:12px;opacity:.85}
+.kv{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px}
+.kv div{background:rgba(255,255,255,.16);border-radius:12px;padding:10px 12px;font-size:12px;color:rgba(255,255,255,.85)}
+.kv b{display:block;font-size:17px;color:#fff;margin-top:2px;font-variant-numeric:tabular-nums}
+.hero.flash{animation:flash .8s}
+@keyframes flash{30%{box-shadow:0 0 0 4px rgba(255,255,255,.7)}}
+
+svg{width:100%;height:200px;display:block}
+
+.logs{background:var(--char);color:#D8DCE2;border-radius:18px;padding:20px 22px;
+      box-shadow:0 8px 24px rgba(0,0,0,.2);display:flex;flex-direction:column;min-height:520px}
+.logs h2{color:#A9B0BA;font-size:14px;margin-bottom:12px;display:flex;justify-content:space-between}
+.logs h2 em{font-style:normal;color:var(--ok);font-size:12px}
+.logbox{flex:1;overflow-y:auto;font-family:"JetBrains Mono",Consolas,monospace;font-size:12.5px;
+        background:var(--char2);border-radius:12px;padding:12px;max-height:560px}
+.log{padding:5px 0;border-bottom:1px dashed rgba(255,255,255,.06);line-height:1.5}
+.log .t{color:#6F7782}.log .a{color:#8FB8E0}.log .w{color:var(--warn)}.log .i{color:#7FCB95}
+
+.history{margin-bottom:20px}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.5px;font-variant-numeric:tabular-nums}
+th{text-align:left;color:var(--muted);font-weight:600;font-size:12px;padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:9px 10px;border-bottom:1px solid #F1ECE2}
+tbody tr:hover{background:var(--cream)}
+td.empty{text-align:center;color:var(--muted);padding:18px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;background:#EEF3F8;color:var(--sky)}
+.pill.alt{background:#FBF0E4;color:var(--accent)}
+
+.control{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+.btns{display:flex;gap:10px}
+button{font:inherit;font-weight:700;font-size:14px;padding:11px 18px;border-radius:12px;cursor:pointer;
+       border:1px solid var(--line);background:#fff;color:var(--ink);transition:.15s}
+button:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgba(0,0,0,.08)}
+button.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+button:disabled{opacity:.5;cursor:wait}
+#report{margin-top:14px;font-size:14px;background:var(--cream);border-radius:12px;padding:12px 14px;display:none}
+footer{text-align:center;color:var(--muted);font-size:12px;margin-top:20px}
+
+@media (max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.main{grid-template-columns:1fr}
+  header{flex-direction:column}.kv{grid-template-columns:repeat(2,1fr)}}

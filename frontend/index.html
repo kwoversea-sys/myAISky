@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>myAISky · AI Weather & Agent Monitoring</title>
+<link rel="preconnect" href="https://cdn.jsdelivr.net">
+<link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css" rel="stylesheet">
+<link href="/css/style.css" rel="stylesheet">
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>my<span>AI</span>Sky</h1>
+      <p class="subtitle">AI Weather &amp; Agent Monitoring Dashboard</p>
+    </div>
+    <div class="badge"><span class="dot"></span>24/7 Sandbox Active</div>
+  </header>
+
+  <section class="stats">
+    <div class="card stat"><div class="label">현재 기온</div><div class="value" id="s-temp">--<small>°C</small></div></div>
+    <div class="card stat"><div class="label">습도</div><div class="value" id="s-hum">--<small>%</small></div></div>
+    <div class="card stat"><div class="label">DB 적재 기록</div><div class="value" id="s-db">0<small>건</small></div></div>
+    <div class="card stat"><div class="label">가동 시간</div><div class="value" id="s-up">0<small>분</small></div></div>
+  </section>
+
+  <section class="main">
+    <div class="left">
+      <div class="card hero" id="hero">
+        <div class="hero-top">
+          <h2>실시간 기상 관측</h2>
+          <span class="src" id="w-src">--</span>
+        </div>
+        <div class="now">
+          <div class="icon" id="w-icon" aria-hidden="true">⏳</div>
+          <div class="now-main">
+            <div class="temp" id="w-temp">--<sup>°C</sup></div>
+            <div class="cond" id="w-cond">불러오는 중…</div>
+          </div>
+        </div>
+        <div class="meta" id="w-meta"></div>
+        <div class="kv">
+          <div>습도<b id="w-hum">--</b></div>
+          <div>풍속<b id="w-wind">--</b></div>
+          <div>1시간 강수<b id="w-rain">--</b></div>
+          <div>격자<b id="w-grid">--</b></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>온도 트렌드 <span class="hint">관측(DB) + 기상청 초단기예보</span></h2>
+        <svg id="chart" viewBox="0 0 640 200" preserveAspectRatio="none"></svg>
+      </div>
+    </div>
+
+    <aside class="logs">
+      <h2>AI 에이전트 실시간 로그 <em>● LIVE</em></h2>
+      <div class="logbox" id="logbox"></div>
+    </aside>
+  </section>
+
+  <section class="card history">
+    <h2>weather_logs 최근 적재 기록 <span class="hint">SQLite · /api/weather/history</span></h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>#</th><th>관측 시각</th><th>기온</th><th>상태</th><th>습도</th><th>풍속</th><th>출처</th></tr></thead>
+        <tbody id="history"><tr><td colspan="7" class="empty">기록 없음</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Manual Control Panel</h2>
+    <div class="control">
+      <span class="muted">기상청 데이터를 즉시 재수집(DB 적재)하거나 요약 리포트를 생성합니다.</span>
+      <div class="btns">
+        <button id="btn-sync">⟳ 데이터 동기화</button>
+        <button id="btn-report" class="primary">리포트 생성</button>
+      </div>
+    </div>
+    <div id="report"></div>
+  </section>
+
+  <footer>myAISky · FastAPI · 데이터: 기상청 단기예보 조회서비스 ·
+    <a href="/docs">/docs</a> · <a href="/api/weather">/api/weather</a> · <a href="/api/weather/history">/api/weather/history</a></footer>
+</div>
+<script src="/js/app.js"></script>
+</body>
+</html>
